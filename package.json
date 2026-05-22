@@ -1,0 +1,15 @@
+{
+  "name": "wechat-agent",
+  "version": "0.1.0",
+  "private": true,
+  "description": "File change archive assistant desktop demo.",
+  "workspaces": [
+    "apps/*",
+    "packages/*"
+  ],
+  "scripts": {
+    "dev": "npm run dev -w @wechat-agent/desktop",
+    "build": "npm run build -w @wechat-agent/desktop",
+    "typecheck": "npm run typecheck -w @wechat-agent/desktop"
+  }
+}

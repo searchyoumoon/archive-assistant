@@ -1,0 +1,227 @@
+import { app, BrowserWindow, dialog, ipcMain, shell } from "electron";
+import { dirname, join } from "node:path";
+import { copyFile, mkdir, readFile, rename, stat, writeFile } from "node:fs/promises";
+
+const isDev = !app.isPackaged;
+const currentDir = __dirname;
+
+app.commandLine.appendSwitch("disable-gpu");
+app.commandLine.appendSwitch("disable-gpu-compositing");
+app.commandLine.appendSwitch("disable-gpu-sandbox");
+app.commandLine.appendSwitch("disable-software-rasterizer");
+app.disableHardwareAcceleration();
+if (isDev) {
+  app.setPath("userData", join(process.cwd(), ".desktop-user-data"));
+}
+
+interface ArchivePayload {
+  sourcePath: string;
+  targetPath: string;
+  rule: {
+    rootDir: string;
+    ledgerFilename: string;
+  };
+  record: Record<string, unknown>;
+}
+
+function createWindow() {
+  const window = new BrowserWindow({
+    width: 1180,
+    height: 760,
+    minWidth: 960,
+    minHeight: 640,
+    title: "Archive Assistant",
+    backgroundColor: "#f5f7fb",
+    webPreferences: {
+      preload: join(currentDir, "../preload/index.cjs"),
+      contextIsolation: true,
+      nodeIntegration: false
+    }
+  });
+
+  if (isDev) {
+    window.loadURL("http://127.0.0.1:5180");
+  } else {
+    window.loadFile(join(currentDir, "../../dist/index.html"));
+  }
+}
+
+app.whenReady().then(() => {
+  createWindow();
+
+  app.on("activate", () => {
+    if (BrowserWindow.getAllWindows().length === 0) {
+      createWindow();
+    }
+  });
+});
+
+app.on("window-all-closed", () => {
+  if (process.platform !== "darwin") {
+    app.quit();
+  }
+});
+
+ipcMain.handle("archive:selectFile", async () => {
+  const result = await dialog.showOpenDialog({
+    properties: ["openFile"],
+    title: "Select file to archive"
+  });
+
+  if (result.canceled || result.filePaths.length === 0) {
+    return null;
+  }
+
+  const filePath = result.filePaths[0];
+  const fileStat = await stat(filePath);
+
+  return {
+    path: filePath,
+    filename: filePath.split(/[\\/]/).pop() ?? "",
+    size: fileStat.size
+  };
+});
+
+ipcMain.handle("archive:selectDirectory", async () => {
+  const result = await dialog.showOpenDialog({
+    properties: ["openDirectory", "createDirectory"],
+    title: "Select archive root directory"
+  });
+
+  if (result.canceled || result.filePaths.length === 0) {
+    return null;
+  }
+
+  return result.filePaths[0];
+});
+
+ipcMain.handle("archive:loadRecords", async (_event, rule?: ArchivePayload["rule"]) => {
+  const ledgerPath = rule ? getLedgerPath(rule) : getDefaultLedgerPath();
+
+  try {
+    const content = await readFile(ledgerPath, "utf8");
+    const records = JSON.parse(content);
+    return Array.isArray(records) ? records : [];
+  } catch {
+    return [];
+  }
+});
+
+ipcMain.handle("archive:archiveFile", async (_event, payload: ArchivePayload) => {
+  const targetDir = dirname(payload.targetPath);
+  await mkdir(targetDir, { recursive: true });
+
+  const sourceStat = await assertReadableFile(payload.sourcePath);
+  if (sourceStat.size === 0) {
+    throw new Error("源文件大小为 0，已停止归档。");
+  }
+
+  if (await pathExists(payload.targetPath)) {
+    throw new Error(`目标文件已存在，请调整版本号或修改目的后重试：${payload.targetPath}`);
+  }
+
+  await copyFile(payload.sourcePath, payload.targetPath);
+  const targetStat = await stat(payload.targetPath);
+
+  if (sourceStat.size !== targetStat.size) {
+    throw new Error(`文件复制校验失败：源文件 ${sourceStat.size} 字节，归档文件 ${targetStat.size} 字节。`);
+  }
+
+  const ledgerPath = getLedgerPath(payload.rule);
+  await mkdir(dirname(ledgerPath), { recursive: true });
+
+  const existingRecords = await readLedger(ledgerPath);
+  const nextRecord = {
+    ...payload.record,
+    archivedAt: formatLocalDateTime(new Date())
+  };
+  const nextRecords = [
+    nextRecord,
+    ...existingRecords.filter((item: Record<string, unknown>) => item.targetPath !== payload.targetPath)
+  ];
+
+  await safeWriteLedger(ledgerPath, nextRecords);
+  return nextRecord;
+});
+
+ipcMain.handle("archive:openPath", async (_event, pathValue: string) => {
+  const result = await shell.openPath(normalizeWindowsPath(pathValue));
+  if (result) {
+    throw new Error(result);
+  }
+  return true;
+});
+
+async function readLedger(ledgerPath: string) {
+  try {
+    const content = await readFile(ledgerPath, "utf8");
+    const records = JSON.parse(content);
+    return Array.isArray(records) ? records : [];
+  } catch {
+    return [];
+  }
+}
+
+async function safeWriteLedger(ledgerPath: string, records: Record<string, unknown>[]) {
+  const content = `${JSON.stringify(records, null, 2)}\n`;
+  const backupPath = `${ledgerPath}.backup`;
+  const tempPath = `${ledgerPath}.tmp`;
+
+  if (await pathExists(ledgerPath)) {
+    await copyFile(ledgerPath, backupPath);
+  }
+
+  await writeFile(tempPath, content, "utf8");
+  await rename(tempPath, ledgerPath);
+}
+
+async function assertReadableFile(filePath: string) {
+  try {
+    const fileStat = await stat(filePath);
+    if (!fileStat.isFile()) {
+      throw new Error("所选路径不是文件。");
+    }
+    return fileStat;
+  } catch (error) {
+    if (error instanceof Error) {
+      throw new Error(`无法读取源文件：${error.message}`);
+    }
+    throw new Error("无法读取源文件。");
+  }
+}
+
+async function pathExists(pathValue: string) {
+  try {
+    await stat(pathValue);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function getLedgerPath(rule: ArchivePayload["rule"]) {
+  if (rule.rootDir) {
+    return join(normalizeWindowsPath(rule.rootDir), rule.ledgerFilename || "archive-ledger.json");
+  }
+
+  return getDefaultLedgerPath();
+}
+
+function getDefaultLedgerPath() {
+  return join(app.getPath("userData"), "archive-ledger.json");
+}
+
+function normalizeWindowsPath(pathValue: string) {
+  return pathValue.replace(/\//g, "\\");
+}
+
+function formatLocalDateTime(date: Date) {
+  const year = String(date.getFullYear());
+  const month = String(date.getMonth() + 1).padStart(2, "0");
+  const day = String(date.getDate()).padStart(2, "0");
+  const hour = String(date.getHours()).padStart(2, "0");
+  const minute = String(date.getMinutes()).padStart(2, "0");
+  const second = String(date.getSeconds()).padStart(2, "0");
+
+  return `${year}-${month}-${day} ${hour}:${minute}:${second}`;
+}
