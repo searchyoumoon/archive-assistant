@@ -438,7 +438,22 @@ textarea:focus {
   border-radius: var(--radius);
 }
 
+.warning-list {
+  display: grid;
+  gap: 8px;
+  margin-top: 20px;
+  padding: 16px;
+  color: #92400e;
+  background: #fffbeb;
+  border: 0;
+  border-radius: var(--radius);
+}
+
 .error-list p {
+  line-height: 1.45;
+}
+
+.warning-list p {
   line-height: 1.45;
 }
 

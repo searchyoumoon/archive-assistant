@@ -57,6 +57,14 @@ interface ArchivePreview {
   version: string;
 }
 
+interface PreflightResult {
+  errors: string[];
+  ok: boolean;
+  sourceSize: number;
+  targetExists: boolean;
+  warnings: string[];
+}
+
 const navItems: NavItem[] = [
   { id: "dashboard", label: "归档工作台", icon: Archive },
   { id: "archive", label: "新建归档", icon: FileCog },
@@ -97,10 +105,14 @@ export function App() {
   const [lastArchiveDir, setLastArchiveDir] = useState("");
   const [lastArchivePath, setLastArchivePath] = useState("");
   const [configLoaded, setConfigLoaded] = useState(false);
+  const [preflight, setPreflight] = useState<PreflightResult | null>(null);
 
   const preview = useMemo(() => buildPreview(rule, form, records), [form, records, rule]);
   const activeItem = navItems.find((item) => item.id === page);
   const validationErrors = useMemo(() => validateArchive(form, rule, preview), [form, preview, rule]);
+  const preflightErrors = preflight?.errors ?? [];
+  const preflightWarnings = preflight?.warnings ?? [];
+  const blockingErrors = [...validationErrors, ...preflightErrors];
 
   useEffect(() => {
     async function loadConfig() {
@@ -136,6 +148,37 @@ export function App() {
       setStatus(error instanceof Error ? error.message : "保存配置失败。");
     });
   }, [configLoaded, rule]);
+
+  useEffect(() => {
+    if (!form.sourcePath || !preview.targetPath || !window.desktopApi?.checkArchivePreflight) {
+      setPreflight(null);
+      return;
+    }
+
+    let disposed = false;
+    window.desktopApi.checkArchivePreflight({
+      sourcePath: form.sourcePath,
+      targetPath: preview.targetPath
+    }).then((result) => {
+      if (!disposed) {
+        setPreflight(result);
+      }
+    }).catch((error) => {
+      if (!disposed) {
+        setPreflight({
+          errors: [error instanceof Error ? error.message : "归档前检查失败。"],
+          ok: false,
+          sourceSize: 0,
+          targetExists: false,
+          warnings: []
+        });
+      }
+    });
+
+    return () => {
+      disposed = true;
+    };
+  }, [form.sourcePath, preview.targetPath]);
 
   function updateRule(nextRule: ArchiveRuleConfig) {
     setRule(nextRule);
@@ -179,17 +222,20 @@ export function App() {
   }
 
   function applySelectedFile(sourcePath: string, sourceFilename: string, sourceSize: number) {
+    const inferred = inferFormFromFilename(sourceFilename, rule);
     updateForm({
       sourcePath,
       sourceFilename,
       sourceSize,
-      contentLabel: inferContentLabel(sourceFilename)
+      contentLabel: inferred.contentLabel,
+      projectName: inferred.projectName ?? form.projectName,
+      workflowStage: inferred.workflowStage ?? form.workflowStage
     });
   }
 
   async function archiveFile() {
-    if (validationErrors.length > 0) {
-      setStatus(`请先处理：${validationErrors[0]}`);
+    if (blockingErrors.length > 0) {
+      setStatus(`请先处理：${blockingErrors[0]}`);
       return;
     }
 
@@ -346,6 +392,8 @@ export function App() {
             onChange={updateForm}
             onSelectFile={selectFile}
             preview={preview}
+            preflightErrors={preflightErrors}
+            preflightWarnings={preflightWarnings}
             rule={rule}
           />
         )}
@@ -388,6 +436,8 @@ function ArchivePage({
   onChange,
   onSelectFile,
   preview,
+  preflightErrors,
+  preflightWarnings,
   rule
 }: {
   errors: string[];
@@ -396,8 +446,12 @@ function ArchivePage({
   onChange: (patch: Partial<ArchiveForm>) => void;
   onSelectFile: () => void;
   preview: ArchivePreview;
+  preflightErrors: string[];
+  preflightWarnings: string[];
   rule: ArchiveRuleConfig;
 }) {
+  const blockingErrors = [...errors, ...preflightErrors];
+
   return (
     <section className="archive-grid">
       <div className="panel form-panel">
@@ -437,9 +491,14 @@ function ArchivePage({
         <PreviewRow label="版本号" value={`v${preview.version}`} />
         <PreviewRow label="文件类型" value={getFileType(form.sourceFilename)} />
         <PreviewRow label="文件大小" value={formatBytes(form.sourceSize)} />
-        {errors.length > 0 && (
+        {blockingErrors.length > 0 && (
           <div className="error-list">
-            {errors.map((error) => <p key={error}>{error}</p>)}
+            {blockingErrors.map((error) => <p key={error}>{error}</p>)}
+          </div>
+        )}
+        {preflightWarnings.length > 0 && (
+          <div className="warning-list">
+            {preflightWarnings.map((warning) => <p key={warning}>{warning}</p>)}
           </div>
         )}
         <div className="ledger-preview">
@@ -448,7 +507,7 @@ function ArchivePage({
           <p>{form.changePurpose || "未填写修改目的"}</p>
           <p>{form.changeSummary || "未填写修改内容"}</p>
         </div>
-        <button className="primary-button" disabled={errors.length > 0} onClick={onArchive} type="button">执行归档</button>
+        <button className="primary-button" disabled={blockingErrors.length > 0} onClick={onArchive} type="button">执行归档</button>
       </div>
     </section>
   );
@@ -708,14 +767,41 @@ function validateArchive(form: ArchiveForm, rule: ArchiveRuleConfig, preview: Ar
   if (!form.changePurpose.trim()) errors.push("请填写修改目的");
   if (!form.changeSummary.trim()) errors.push("请填写修改内容");
   if (!form.archivedBy.trim()) errors.push("请填写归档人");
-  if (preview.targetPath.length > 220) errors.push("归档路径较长，建议缩短文件内容或修改目的");
+  if (preview.targetPath.length > 250) errors.push("归档路径过长，请缩短文件内容、修改目的或归档根目录");
 
   return errors;
 }
 
-function inferContentLabel(filename: string) {
+function inferFormFromFilename(filename: string, rule: ArchiveRuleConfig) {
+  const normalizedName = normalizeFilenameText(filename);
+  const projectName = findIncludedOption(normalizedName, rule.projects);
+  const workflowStage = findIncludedOption(normalizedName, rule.workflowStages);
+
+  return {
+    contentLabel: inferContentLabel(filename, projectName, workflowStage),
+    projectName,
+    workflowStage
+  };
+}
+
+function findIncludedOption(normalizedName: string, options: string[]) {
+  return options.find((option) => normalizedName.includes(normalizeFilenameText(option)));
+}
+
+function inferContentLabel(filename: string, projectName = "", workflowStage = "") {
   const baseName = filename.replace(/\.[^.]+$/, "");
-  const parts = baseName.split(/[_\-\s]+/).filter(Boolean);
+  let cleaned = baseName;
+
+  [projectName, workflowStage].filter(Boolean).forEach((value) => {
+    cleaned = cleaned.replace(new RegExp(escapeRegExp(value), "gi"), "");
+  });
+
+  cleaned = cleaned
+    .replace(/\b(19|20)\d{2}[-_.年]?\d{1,2}[-_.月]?\d{0,2}日?\b/g, "")
+    .replace(/\b\d{8}\b/g, "")
+    .replace(/\b\d{4}[-_.]\d{1,2}[-_.]\d{1,2}\b/g, "");
+
+  const parts = cleaned.split(/[_\-\s]+/).filter(Boolean);
 
   if (parts.length >= 3 && parts[1].includes("阶段")) {
     return removeVersionWords(parts.slice(2).join("_"));
@@ -725,7 +811,7 @@ function inferContentLabel(filename: string) {
     return removeVersionWords(parts[1]);
   }
 
-  return removeVersionWords(baseName);
+  return removeVersionWords(cleaned) || removeVersionWords(baseName);
 }
 
 function removeVersionWords(value: string) {
@@ -734,6 +820,14 @@ function removeVersionWords(value: string) {
     .replace(/初版|终版|最终版|修改版|修订版|最新版/g, "")
     .replace(/[_\-\s]+$/g, "")
     .trim();
+}
+
+function normalizeFilenameText(value: string) {
+  return value.replace(/\.[^.]+$/, "").replace(/[_\-\s]+/g, "").toLowerCase();
+}
+
+function escapeRegExp(value: string) {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
 function getNextVersion(form: ArchiveForm, records: ArchiveRecord[]) {

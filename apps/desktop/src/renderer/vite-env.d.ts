@@ -23,6 +23,16 @@ interface DesktopApi {
     };
     record: any;
   }): Promise<any>;
+  checkArchivePreflight(payload: {
+    sourcePath: string;
+    targetPath: string;
+  }): Promise<{
+    errors: string[];
+    ok: boolean;
+    sourceSize: number;
+    targetExists: boolean;
+    warnings: string[];
+  }>;
 }
 
 interface Window {

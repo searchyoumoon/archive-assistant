@@ -24,6 +24,11 @@ interface ArchivePayload {
   record: Record<string, unknown>;
 }
 
+interface PreflightPayload {
+  sourcePath: string;
+  targetPath: string;
+}
+
 interface ArchiveRuleConfig {
   rootDir: string;
   directoryTemplate: string;
@@ -132,6 +137,45 @@ ipcMain.handle("config:saveArchiveConfig", async (_event, config: ArchiveRuleCon
   await mkdir(dirname(configPath), { recursive: true });
   await safeWriteJson(configPath, config);
   return true;
+});
+
+ipcMain.handle("archive:preflight", async (_event, payload: PreflightPayload) => {
+  const errors: string[] = [];
+  const warnings: string[] = [];
+  let sourceSize = 0;
+  let targetExists = false;
+
+  try {
+    const sourceStat = await assertReadableFile(payload.sourcePath);
+    sourceSize = sourceStat.size;
+
+    if (sourceStat.size === 0) {
+      errors.push("源文件大小为 0，不能归档。");
+    }
+  } catch (error) {
+    errors.push(error instanceof Error ? error.message : "无法读取源文件。");
+  }
+
+  if (payload.sourcePath && payload.targetPath && normalizeWindowsPath(payload.sourcePath).toLowerCase() === normalizeWindowsPath(payload.targetPath).toLowerCase()) {
+    errors.push("归档目标不能与源文件路径相同。");
+  }
+
+  if (payload.targetPath.length > 220) {
+    warnings.push("归档路径较长，在 Windows 旧系统上可能打开或复制失败，建议缩短文件内容或修改目的。");
+  }
+
+  targetExists = await pathExists(payload.targetPath);
+  if (targetExists) {
+    errors.push("目标文件已存在，请调整文件内容、修改目的或版本号后再归档。");
+  }
+
+  return {
+    errors,
+    ok: errors.length === 0,
+    sourceSize,
+    targetExists,
+    warnings
+  };
 });
 
 ipcMain.handle("archive:archiveFile", async (_event, payload: ArchivePayload) => {
