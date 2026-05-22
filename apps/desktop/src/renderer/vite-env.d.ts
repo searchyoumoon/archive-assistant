@@ -1,6 +1,8 @@
 /// <reference types="vite/client" />
 
 interface DesktopApi {
+  loadArchiveConfig(): Promise<any | null>;
+  saveArchiveConfig(config: any): Promise<boolean>;
   selectArchiveFile(): Promise<{
     path: string;
     filename: string;

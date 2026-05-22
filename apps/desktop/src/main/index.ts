@@ -24,6 +24,15 @@ interface ArchivePayload {
   record: Record<string, unknown>;
 }
 
+interface ArchiveRuleConfig {
+  rootDir: string;
+  directoryTemplate: string;
+  filenameTemplate: string;
+  ledgerFilename: string;
+  projects: string[];
+  workflowStages: string[];
+}
+
 function createWindow() {
   const window = new BrowserWindow({
     width: 1180,
@@ -107,6 +116,24 @@ ipcMain.handle("archive:loadRecords", async (_event, rule?: ArchivePayload["rule
   }
 });
 
+ipcMain.handle("config:loadArchiveConfig", async () => {
+  const configPath = getConfigPath();
+
+  try {
+    const content = await readFile(configPath, "utf8");
+    return JSON.parse(content);
+  } catch {
+    return null;
+  }
+});
+
+ipcMain.handle("config:saveArchiveConfig", async (_event, config: ArchiveRuleConfig) => {
+  const configPath = getConfigPath();
+  await mkdir(dirname(configPath), { recursive: true });
+  await safeWriteJson(configPath, config);
+  return true;
+});
+
 ipcMain.handle("archive:archiveFile", async (_event, payload: ArchivePayload) => {
   const targetDir = dirname(payload.targetPath);
   await mkdir(targetDir, { recursive: true });
@@ -163,16 +190,20 @@ async function readLedger(ledgerPath: string) {
 }
 
 async function safeWriteLedger(ledgerPath: string, records: Record<string, unknown>[]) {
-  const content = `${JSON.stringify(records, null, 2)}\n`;
-  const backupPath = `${ledgerPath}.backup`;
-  const tempPath = `${ledgerPath}.tmp`;
+  await safeWriteJson(ledgerPath, records);
+}
 
-  if (await pathExists(ledgerPath)) {
-    await copyFile(ledgerPath, backupPath);
+async function safeWriteJson(pathValue: string, value: unknown) {
+  const content = `${JSON.stringify(value, null, 2)}\n`;
+  const backupPath = `${pathValue}.backup`;
+  const tempPath = `${pathValue}.tmp`;
+
+  if (await pathExists(pathValue)) {
+    await copyFile(pathValue, backupPath);
   }
 
   await writeFile(tempPath, content, "utf8");
-  await rename(tempPath, ledgerPath);
+  await rename(tempPath, pathValue);
 }
 
 async function assertReadableFile(filePath: string) {
@@ -209,6 +240,10 @@ function getLedgerPath(rule: ArchivePayload["rule"]) {
 
 function getDefaultLedgerPath() {
   return join(app.getPath("userData"), "archive-ledger.json");
+}
+
+function getConfigPath() {
+  return join(app.getPath("userData"), "config.json");
 }
 
 function normalizeWindowsPath(pathValue: string) {

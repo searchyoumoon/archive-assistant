@@ -90,16 +90,33 @@ const defaultForm: ArchiveForm = {
 export function App() {
   const browserFileInputRef = useRef<HTMLInputElement | null>(null);
   const [page, setPage] = useState<PageId>("dashboard");
-  const [rule, setRule] = useState(loadStoredRule);
+  const [rule, setRule] = useState(defaultRule);
   const [form, setForm] = useState(defaultForm);
   const [records, setRecords] = useState<ArchiveRecord[]>([]);
   const [status, setStatus] = useState("");
   const [lastArchiveDir, setLastArchiveDir] = useState("");
   const [lastArchivePath, setLastArchivePath] = useState("");
+  const [configLoaded, setConfigLoaded] = useState(false);
 
   const preview = useMemo(() => buildPreview(rule, form, records), [form, records, rule]);
   const activeItem = navItems.find((item) => item.id === page);
   const validationErrors = useMemo(() => validateArchive(form, rule, preview), [form, preview, rule]);
+
+  useEffect(() => {
+    async function loadConfig() {
+      const fileConfig = await window.desktopApi?.loadArchiveConfig?.();
+      const nextRule = normalizeRule(fileConfig ?? loadStoredRule());
+      setRule(nextRule);
+      setForm((current) => ({
+        ...current,
+        projectName: nextRule.projects[0] ?? "",
+        workflowStage: nextRule.workflowStages[0] ?? ""
+      }));
+      setConfigLoaded(true);
+    }
+
+    loadConfig();
+  }, []);
 
   useEffect(() => {
     window.desktopApi?.loadArchiveRecords?.(rule).then((loaded) => {
@@ -110,8 +127,15 @@ export function App() {
   }, [rule]);
 
   useEffect(() => {
+    if (!configLoaded) {
+      return;
+    }
+
     localStorage.setItem("archive-rule-config", JSON.stringify(rule));
-  }, [rule]);
+    window.desktopApi?.saveArchiveConfig?.(rule).catch((error) => {
+      setStatus(error instanceof Error ? error.message : "保存配置失败。");
+    });
+  }, [configLoaded, rule]);
 
   function updateRule(nextRule: ArchiveRuleConfig) {
     setRule(nextRule);
@@ -759,19 +783,25 @@ function loadStoredRule() {
   try {
     const raw = localStorage.getItem("archive-rule-config");
     if (!raw) return defaultRule;
-    const parsed = JSON.parse(raw) as Partial<ArchiveRuleConfig>;
-
-    return {
-      ...defaultRule,
-      ...parsed,
-      projects: Array.isArray(parsed.projects) && parsed.projects.length > 0 ? parsed.projects : defaultRule.projects,
-      workflowStages: Array.isArray(parsed.workflowStages) && parsed.workflowStages.length > 0
-        ? parsed.workflowStages
-        : defaultRule.workflowStages
-    };
+    return normalizeRule(JSON.parse(raw));
   } catch {
     return defaultRule;
   }
+}
+
+function normalizeRule(value: unknown): ArchiveRuleConfig {
+  const parsed = typeof value === "object" && value !== null ? value as Partial<ArchiveRuleConfig> : {};
+
+  return {
+    rootDir: typeof parsed.rootDir === "string" ? parsed.rootDir : defaultRule.rootDir,
+    directoryTemplate: typeof parsed.directoryTemplate === "string" ? parsed.directoryTemplate : defaultRule.directoryTemplate,
+    filenameTemplate: typeof parsed.filenameTemplate === "string" ? parsed.filenameTemplate : defaultRule.filenameTemplate,
+    ledgerFilename: typeof parsed.ledgerFilename === "string" ? parsed.ledgerFilename : defaultRule.ledgerFilename,
+    projects: Array.isArray(parsed.projects) && parsed.projects.length > 0 ? parsed.projects : defaultRule.projects,
+    workflowStages: Array.isArray(parsed.workflowStages) && parsed.workflowStages.length > 0
+      ? parsed.workflowStages
+      : defaultRule.workflowStages
+  };
 }
 
 function filterRecords(records: ArchiveRecord[], query: string, project: string, stage: string) {
